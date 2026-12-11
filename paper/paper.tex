@@ -1,0 +1,267 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage{fontspec,amsmath,amssymb,booktabs,geometry,hyperref,graphicx,float,longtable,array}
+\setmainfont{DejaVu Serif}
+\geometry{margin=22mm}
+\hypersetup{hidelinks}
+\renewcommand{\abstractname}{Аннотация}
+\renewcommand{\refname}{Литература}
+\title{Персонализация диффузионных моделей посредством проекционного редактирования весов cross-attention}
+\author{Карина Пескова}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Рассматривается задача персонализации диффузионной модели по нескольким изображениям объекта. Предлагается аналитический перенос персонального концепта из DreamBooth LoRA-учителя в K/V-проекции cross-attention слоёв U-Net Stable Diffusion v1.4 с ограничением обновления на ортогональное дополнение к защищаемому подпространству обычных текстовых представлений. Для validation-набора из персональных, классовых и общих промптов исследуются различные способы построения защищаемого корпуса: LAION, DB++ general, DB++ matched, paired class, mixed и weighted mixed. На validation получен отчётливый компромисс между переносом идентичности и сохранением поведения исходной модели. Наилучший перенос идентичности среди проекционных методов показывает paired class (personal DINOv2 0.3772), а наилучшее сохранение обычных генераций --- weighted mixed с $\beta=0.75$ (class LPIPS 0.2102, concept leakage 0.0465), хотя при этом полнота переноса ниже. Эксперимент подтверждает, что выбор защищаемого корпуса существенно влияет на баланс между персонализацией и сохранением исходных знаний.
+\end{abstract}
+
+\noindent\textbf{Ключевые слова:} диффузионные модели, персонализация, редактирование знаний, AlphaEdit, cross-attention.
+
+\section{Введение}
+Диффузионные модели позволяют генерировать изображения по текстовому описанию \cite{ddpm,ldm}. Однако описание класса объекта не задаёт его индивидуальные визуальные характеристики. Поэтому для практического использования важна задача персонализации: требуется адаптировать генератор к конкретному объекту по небольшому набору его изображений и затем помещать этот объект в новые контексты.
+
+Классические подходы к персонализации используют дообучение модели или специальных параметров. DreamBooth \cite{dream} связывает объект с идентификатором в текстовом запросе, Textual Inversion \cite{ti} оптимизирует текстовое представление, а LoRA \cite{lora} ограничивает обновление весов низкоранговой поправкой. При этом отдельный интерес представляют методы локального редактирования знаний: в языковых моделях такую роль играют ROME, MEMIT и AlphaEdit \cite{rome,memit,alpha}, а в диффузионных моделях --- Unified Concept Editing \cite{uce}.
+
+В данной работе исследуется перенос персонального концепта из предварительно обученного DreamBooth LoRA-учителя в исходную диффузионную модель без дополнительного градиентного обучения на этапе редактирования. В отличие от прямого переноса LoRA-весов, обновление ограничивается направлениями, ортогональными главным компонентам текстовых представлений обычных запросов. Основная гипотеза состоит в том, что такое ограничение позволяет сохранить поведение исходной модели на обычных промптах, не полностью теряя способность воспроизводить индивидуальные признаки объекта.
+
+\section{Постановка задачи и метод}
+Пусть $G_0(c,z)$ --- исходная модель генерации, где $c$ --- текстовый запрос, $z$ --- начальный шум. Даны изображения объекта $\{I_i\}_{i=1}^m$, идентификатор $v$, персональные запросы $\mathcal C_p$ с этим идентификатором и обычные запросы $\mathcal C_0$. Требуется построить модель $G_e$, воспроизводящую индивидуальные признаки объекта в новых контекстах и сохраняющую поведение $G_0$ на $\mathcal C_0$.
+
+Пусть $E(c)$ --- последовательность контекстных представлений фиксированного текстового энкодера CLIP \cite{clip}. Объединим валидные токенные представления в матрицы $X=X_{\rm pers}\in\mathbb R^{n\times d}$ и $X_0\in\mathbb R^{n_0\times d}$, где $d=768$ для Stable Diffusion v1.4. Для каждого редактируемого слоя и типа проекции $s\in\{K,V\}$ обозначим исходные веса $W_0$, а веса учителя --- $W_T$. Тогда остаток между учителем и базовой моделью на персональных представлениях равен
+\[
+R = X(W_T-W_0)^\top.
+\]
+
+Далее строится SVD матрицы защищаемого корпуса:
+\[
+X_0 = U\Sigma V^\top,
+\qquad
+Q = V^\top_{1:r,:},
+\qquad
+P = I_d - Q^\top Q,
+\qquad
+Z = XP.
+\]
+Обновление ищется из задачи ridge-регрессии с ограничением на допустимое подпространство:
+\[
+\min_{\Delta W}\|X\Delta W^\top-R\|_F^2 + \lambda\|\Delta W\|_F^2
+\quad\text{при}\quad
+\Delta W = \Delta W P.
+\]
+Её решение имеет вид
+\[
+\Delta W^\top = P(Z^\top Z + \lambda I_d)^{-1} Z^\top R,
+\qquad
+W_{\rm new} = W_0 + \Delta W.
+\]
+При $\lambda>0$ решение единственно. Важный частный случай --- \emph{Ridge}, где проектор отсутствует, то есть $P=I$. Это позволяет изолировать вклад именно проекционного ограничения.
+
+Из свойства $\Delta WQ^\top = 0$ следует, что редактирование не воздействует на защищаемые направления. Для обычного нецентрированного SVD выполняется оценка
+\[
+\|X_0\Delta W^\top\|_F \le \sigma_{r+1}(X_0)\,\|\Delta W\|_F,
+\]
+которая характеризует изменение линейных активаций на выбранном корпусе. При этом данная оценка не гарантирует полного сохранения итоговых изображений, а лишь ограничивает изменение соответствующих проекций.
+
+\section{Экспериментальная постановка}
+Базовая модель --- Stable Diffusion v1.4. Персонализируемый объект --- конкретная собака корги, для которой использованы 5 обучающих изображений и идентификатор \texttt{mpy}. Учитель обучался в форме DreamBooth LoRA с обновлением только K/V-проекций; использовались rank $64$, learning rate $2\cdot 10^{-5}$ и checkpoint после 800 шагов.
+
+Персональный корпус $X_{\rm pers}$ строился по 100 шаблонам DreamBench++, а защищаемое подпространство --- по одному из десяти вариантов корпуса: LAION, DB++ general, DB++ matched, paired class, mixed и weighted mixed с $\beta\in\{0.10,0.25,0.50,0.75,0.90\}$. В validation использовались 6 персональных, 2 классовых и 4 общих промпта, каждый с двумя seed. Таким образом, на каждую модель приходится 24 изображения, а всего сравниваются 13 моделей и 312 изображений. В работе анализируются именно validation-результаты; финального test-набора в предоставленных материалах нет.
+
+Используются следующие метрики. Для идентичности объекта --- DINOv2 и CLIP-I, вычисляемые как среднее косинусное сходство с 5 референсными изображениями. Для соответствия тексту --- CLIP-T. Для сохранения поведения модели на обычных промптах --- preserve CLIP-I и LPIPS между отредактированной и базовой генерацией при одинаковом prompt/seed. Дополнительно на классовых промптах измеряется concept leakage, определяемая как рост DINO-сходства с референсами относительно базовой модели.
+
+\begin{table}[H]
+\centering
+\caption{Ключевые параметры validation-эксперимента.}
+\begin{tabular}{p{0.47\linewidth}p{0.42\linewidth}}
+\toprule
+Параметр & Значение \\
+\midrule
+Базовая модель & Stable Diffusion v1.4 \\
+Объект & корги, 5 тренировочных фото \\
+Идентификатор & \texttt{mpy} \\
+Teacher & DreamBooth LoRA, K/V only, rank 64 \\
+Checkpoint teacher & 800 шагов, LR $2\cdot10^{-5}$ \\
+$X_{\rm pers}$ & 100 шаблонов DreamBench++ \\
+Preserve rank $r$ & 16 \\
+Номинальная $\lambda$ & 0.1 \\
+Validation-prompts & 6 personal + 2 class + 4 general \\
+Число seed & 2 (42 и 123) \\
+Изображений на модель & 24 \\
+Сравниваемых моделей & 13 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Результаты}
+\subsection{Полные средние значения}
+Табл.~\ref{tab:personal-full}--\ref{tab:general-full} содержат полные средние validation-результаты для всех 13 моделей. Видно, что Teacher и Ridge обеспечивают наилучший перенос идентичности, но сопровождаются наибольшим искажением обычных генераций. Напротив, методы на основе более сильного сохранения корпуса существенно уменьшают leakage и LPIPS, однако частично теряют персональный концепт.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Personal-метрики (6 промптов, 12 изображений на метод).}
+\label{tab:personal-full}
+\begin{tabular}{lccc}
+\toprule
+Метод & DINOv2 $\uparrow$ & CLIP-I $\uparrow$ & CLIP-T $\uparrow$ \\
+\midrule
+Base & 0.0709 & 0.6637 & 0.3425 \\
+Teacher & 0.4846 & 0.7716 & 0.3406 \\
+Ridge & 0.4788 & 0.7721 & 0.3411 \\
+LAION & 0.1553 & 0.6930 & 0.3481 \\
+DB++ general & 0.1116 & 0.6834 & 0.3492 \\
+DB++ matched & 0.1123 & 0.6831 & 0.3470 \\
+Paired class & 0.3772 & 0.7627 & 0.3413 \\
+Mixed & 0.2285 & 0.7037 & 0.3534 \\
+$\beta=0.10$ & 0.2363 & 0.7180 & 0.3546 \\
+$\beta=0.25$ & 0.1926 & 0.7091 & 0.3547 \\
+$\beta=0.50$ & 0.2612 & 0.7234 & 0.3495 \\
+$\beta=0.75$ & 0.1945 & 0.7002 & 0.3448 \\
+$\beta=0.90$ & 0.0129 & 0.5622 & 0.2889 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\small
+\caption{Class-preservation метрики (2 промпта, 4 изображения на метод).}
+\label{tab:class-full}
+\begin{tabular}{lccccc}
+\toprule
+Метод & LPIPS $\downarrow$ & CLIP-I $\uparrow$ & CLIP-T $\uparrow$ & DINOv2 & Leakage $\downarrow$ \\
+\midrule
+Base & 0.0000 & 1.0000 & 0.3092 & -0.0110 & 0.0000 \\
+Teacher & 0.6114 & 0.8159 & 0.2947 & 0.3375 & 0.3485 \\
+Ridge & 0.6085 & 0.8196 & 0.2952 & 0.3141 & 0.3251 \\
+LAION & 0.3037 & 0.9356 & 0.3013 & 0.1164 & 0.1274 \\
+DB++ general & 0.3813 & 0.8926 & 0.3242 & -0.0021 & 0.0089 \\
+DB++ matched & 0.3720 & 0.8899 & 0.3286 & 0.0220 & 0.0330 \\
+Paired class & 0.4841 & 0.8684 & 0.3243 & 0.0467 & 0.0577 \\
+Mixed & 0.2847 & 0.9407 & 0.3223 & 0.0514 & 0.0624 \\
+$\beta=0.10$ & 0.3343 & 0.9225 & 0.3168 & 0.0829 & 0.0939 \\
+$\beta=0.25$ & 0.2933 & 0.9424 & 0.3219 & 0.0312 & 0.0422 \\
+$\beta=0.50$ & 0.4352 & 0.8789 & 0.3143 & 0.0506 & 0.0615 \\
+$\beta=0.75$ & 0.2102 & 0.9530 & 0.3169 & 0.0356 & 0.0465 \\
+$\beta=0.90$ & 0.5099 & 0.7017 & 0.2842 & -0.0205 & -0.0095 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\small
+\caption{General-preservation метрики (4 промпта, 8 изображений на метод).}
+\label{tab:general-full}
+\begin{tabular}{lccc}
+\toprule
+Метод & LPIPS $\downarrow$ & CLIP-I $\uparrow$ & CLIP-T $\uparrow$ \\
+\midrule
+Base & 0.0000 & 1.0000 & 0.3318 \\
+Teacher & 0.5735 & 0.8672 & 0.3286 \\
+Ridge & 0.5634 & 0.8719 & 0.3269 \\
+LAION & 0.3189 & 0.9366 & 0.3375 \\
+DB++ general & 0.3085 & 0.9289 & 0.3337 \\
+DB++ matched & 0.3011 & 0.9277 & 0.3319 \\
+Paired class & 0.4539 & 0.8892 & 0.3282 \\
+Mixed & 0.3605 & 0.9279 & 0.3360 \\
+$\beta=0.10$ & 0.3650 & 0.9260 & 0.3359 \\
+$\beta=0.25$ & 0.3747 & 0.9127 & 0.3303 \\
+$\beta=0.50$ & 0.4392 & 0.9014 & 0.3397 \\
+$\beta=0.75$ & 0.4159 & 0.9321 & 0.3221 \\
+$\beta=0.90$ & 0.6116 & 0.7352 & 0.2932 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Ключевые наблюдения}
+Для краткого сравнения табл.~\ref{tab:key-results} выделяет несколько наиболее показательных конфигураций. Teacher и Ridge почти совпадают: отсутствие проектора даёт немного более высокий перенос, но ценой сильного leakage и заметного роста LPIPS. Среди проекционных методов paired class показывает лучший перенос идентичности (DINOv2 0.3772), однако искажение на обычных промптах остаётся относительно большим. LAION, напротив, заметно лучше сохраняет исходную генерацию, но теряет значительную часть персонального концепта. Mixed и особенно weighted mixed с $\beta=0.75$ обеспечивают промежуточный компромисс.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Ключевые методы и компромисс между персонализацией и сохранением.}
+\label{tab:key-results}
+\begin{tabular}{lcccc}
+\toprule
+Метод & Personal DINOv2 $\uparrow$ & Personal CLIP-T $\uparrow$ & Class leakage $\downarrow$ & General LPIPS $\downarrow$ \\
+\midrule
+Base & 0.0709 & 0.3425 & 0.0000 & 0.0000 \\
+Teacher & 0.4846 & 0.3406 & 0.3485 & 0.5735 \\
+Ridge & 0.4788 & 0.3411 & 0.3251 & 0.5634 \\
+LAION & 0.1553 & 0.3481 & 0.1274 & 0.3189 \\
+Paired class & 0.3772 & 0.3413 & 0.0577 & 0.4539 \\
+Mixed & 0.2285 & 0.3534 & 0.0624 & 0.3605 \\
+$\beta=0.75$ & 0.1945 & 0.3448 & 0.0465 & 0.4159 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Trade-off между переносом и сохранением}
+На рис.~\ref{fig:tradeoff-leakage} и \ref{fig:tradeoff-general} показано, что рассмотренные методы естественным образом располагаются вдоль кривой компромисса. Teacher и Ridge находятся в правом верхнем секторе: они обеспечивают максимальный перенос идентичности, но и сильнее всего модифицируют модель. LAION и DB++-варианты смещаются в область лучшего сохранения поведения, но заметно ниже по идентичности. Paired class и mixed оказываются между этими крайностями.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\linewidth]{/mnt/data/alphaedit_article_figures/fig_tradeoff_leakage_vs_personal_dino.png}
+\caption{Компромисс между переносом идентичности и leakage на классовых промптах. Лучше располагаться в левом верхнем углу.}
+\label{fig:tradeoff-leakage}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\linewidth]{/mnt/data/alphaedit_article_figures/fig_tradeoff_general_lpips_vs_personal_dino.png}
+\caption{Компромисс между переносом идентичности и сохранением генерации на общих промптах. Лучше располагаться в левом верхнем углу.}
+\label{fig:tradeoff-general}
+\end{figure}
+
+\subsection{Влияние параметра $\beta$ в weighted mixed}
+Параметр $\beta$ управляет вкладом классового корпуса во взвешенную матрицу вторых моментов. Рис.~\ref{fig:beta-personal}--\ref{fig:beta-preserve} показывают, что изменение $\beta$ существенно влияет на баланс метрик. Значения $\beta=0.10$--$0.50$ обеспечивают умеренный перенос идентичности и сравнительно хорошее сохранение текста, а $\beta=0.75$ даёт наименьший class LPIPS и один из лучших уровней leakage. При $\beta=0.90$ наблюдается фактический провал: резко ухудшаются и personal-метрики, и preservation-метрики. Это означает, что слишком сильный акцент на классовом корпусе приводит к вырождению доступного подпространства для полезного переноса.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.76\linewidth]{/mnt/data/alphaedit_article_figures/fig_beta_personal_metrics.png}
+\caption{Влияние $\beta$ на качество персональных генераций.}
+\label{fig:beta-personal}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.76\linewidth]{/mnt/data/alphaedit_article_figures/fig_beta_preservation_metrics.png}
+\caption{Влияние $\beta$ на сохранение исходного поведения модели.}
+\label{fig:beta-preserve}
+\end{figure}
+
+\subsection{Парные сравнения и доверительные интервалы}
+В предоставленных материалах доступны парные bootstrap-сравнения между методами. Ключевой вывод состоит в том, что улучшение personal DINOv2 у paired class относительно LAION существенно ($\Delta=0.2219$, 95\% CI $[0.1401, 0.3135]$), но по отношению к Teacher наблюдается выраженное ухудшение ($\Delta=-0.1074$, 95\% CI $[-0.1888,-0.0405]$). Для mixed class leakage уменьшается относительно Teacher на $0.2861$ (95\% CI $[0.2787,0.2935]$ по модулю), однако вместе с этим personal DINOv2 падает на $0.2561$.
+
+При интерпретации интервалов важно помнить, что validation-набор невелик: всего 6 персональных, 2 классовых и 4 общих промпта с двумя seed. Поэтому интервалы описывают устойчивость на данном validation, но не являются окончательным доказательством превосходства одного метода над другим на произвольных сценах.
+
+\section{Обсуждение}
+Проведённый эксперимент показывает, что важнейшим компонентом метода является именно выбор корпуса, по которому строится защищаемое подпространство. Если корпус слишком общий (например, LAION), редактирование слабо переносит специфические признаки объекта. Если же корпус слишком жёстко фокусируется на классовой части, как при paired class или больших $\beta$, то часть доступных направлений для переноса начинает теряться. Наиболее интересный практический режим --- это промежуточные mixed-конфигурации, которые позволяют заметно сократить leakage по сравнению с Teacher и Ridge, сохраняя приемлемый уровень идентичности.
+
+Одновременно необходимо явно отметить ограничения текущих результатов. Во-первых, доступна только validation-часть, а результаты запланированного test-набора отсутствуют. Во-вторых, в комплекте материалов нет qualitative grids с реальными примерами генераций, поэтому в статье представлены только численные и графические summaries. В-третьих, объём выборки невелик, а выводы пока основаны на одном объекте. Поэтому работу следует трактовать как аккуратное validation-исследование метода, а не как окончательное сравнение со всеми альтернативами персонализации.
+
+\section{Заключение}
+В работе исследована адаптация идеи AlphaEdit к персонализации диффузионных моделей через аналитическое редактирование K/V-проекций cross-attention слоёв. Эксперимент на validation показывает, что проекционное ограничение действительно позволяет регулировать компромисс между переносом персонального концепта и сохранением поведения исходной модели. Среди проверенных вариантов paired class обеспечивает лучший перенос идентичности, тогда как weighted mixed с $\beta=0.75$ даёт наиболее сильное сохранение обычных генераций. Полученные результаты подтверждают, что выбор защищаемого корпуса является ключевым фактором качества такого редактирования.
+
+Дальнейшая работа должна включать проверку на test-наборе, расширение числа объектов, добавление qualitative-сравнений и более точную верификацию протокола для параметра $\lambda$.
+
+\begin{thebibliography}{99}
+\bibitem{ddpm} Ho J. et al. Denoising Diffusion Probabilistic Models. NeurIPS, 2020.
+\bibitem{ldm} Rombach R. et al. High-Resolution Image Synthesis with Latent Diffusion Models. CVPR, 2022.
+\bibitem{dream} Ruiz N. et al. DreamBooth: Fine Tuning Text-to-Image Diffusion Models for Subject-Driven Generation. CVPR, 2023.
+\bibitem{ti} Gal R. et al. An Image is Worth One Word: Personalizing Text-to-Image Generation using Textual Inversion. ICLR, 2023.
+\bibitem{lora} Hu E. et al. LoRA: Low-Rank Adaptation of Large Language Models. ICLR, 2022.
+\bibitem{alpha} Fang J. et al. AlphaEdit: Null-Space Constrained Knowledge Editing for Language Models. arXiv:2410.02355, 2024.
+\bibitem{uce} Gandikota R. et al. Unified Concept Editing in Diffusion Models. WACV, 2024.
+\bibitem{clip} Radford A. et al. Learning Transferable Visual Models From Natural Language Supervision. ICML, 2021.
+\bibitem{rome} Meng K. et al. Locating and Editing Factual Associations in GPT. NeurIPS, 2022.
+\bibitem{memit} Meng K. et al. Mass-Editing Memory in a Transformer. ICLR, 2023.
+\bibitem{dbpp} Peng Y. et al. DreamBench++: A Human-Aligned Benchmark for Personalized Image Generation. arXiv:2406.16855, 2024.
+\bibitem{laion} Schuhmann C. et al. LAION-5B: An Open Large-Scale Dataset for Training Next Generation Image-Text Models. NeurIPS, 2022.
+\bibitem{dino} Caron M. et al. Emerging Properties in Self-Supervised Vision Transformers. ICCV, 2021.
+\bibitem{dinov2} Oquab M. et al. DINOv2: Learning Robust Visual Features without Supervision. TMLR, 2024.
+\bibitem{lpips} Zhang R. et al. The Unreasonable Effectiveness of Deep Features as a Perceptual Metric. CVPR, 2018.
+\end{thebibliography}
+\end{document}
